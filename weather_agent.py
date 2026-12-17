@@ -29,6 +29,9 @@ import re
 import smtplib
 import ssl
 import sys
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -44,6 +47,11 @@ PLACE_NAME = "Asia/Kolkata"  # label shown in the email
 from dotenv import load_dotenv
 
 load_dotenv()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+EMAIL_USER = os.environ.get("EMAIL_USER", "").strip()
+EMAIL_PASS = os.environ.get("EMAIL_PASS", "").strip()
+EMAIL_TO = os.environ.get("EMAIL_TO", "").strip()
+NEWS_API_KEY = os.environ.get("NEWS_API_KEY", "").strip()
 SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 
@@ -80,33 +88,138 @@ def wmo(code):
     return WMO.get(int(code), f"Code {code}") if code is not None else "n/a"
 
 
-def fetch_weather():
+def _fetch_wttr_fallback():
+    """Fallback to wttr.in when Open-Meteo is temporarily unavailable (e.g. 503)."""
     r = requests.get(
-        "https://api.open-meteo.com/v1/forecast",
-        params={
-            "latitude": LATITUDE,
-            "longitude": LONGITUDE,
-            "timezone": "auto",
-            "forecast_days": 2,
-            "current": ",".join([
-                "temperature_2m", "apparent_temperature", "relative_humidity_2m",
-                "precipitation", "weather_code", "cloud_cover",
-                "wind_speed_10m", "wind_gusts_10m", "is_day",
-            ]),
-            "hourly": ",".join([
-                "temperature_2m", "apparent_temperature", "precipitation_probability",
-                "precipitation", "weather_code", "wind_speed_10m", "uv_index", "visibility",
-            ]),
-            "daily": ",".join([
-                "weather_code", "temperature_2m_max", "temperature_2m_min",
-                "precipitation_sum", "precipitation_probability_max",
-                "uv_index_max", "sunrise", "sunset", "wind_speed_10m_max",
-            ]),
-        },
+        f"https://wttr.in/{LATITUDE},{LONGITUDE}",
+        params={"format": "j1"},
+        headers={"User-Agent": "WeatherAgent/1.0"},
         timeout=HTTP_TIMEOUT,
     )
     r.raise_for_status()
-    return r.json()
+    data = r.json()
+    cur = (data.get("current_condition") or [{}])[0]
+    days_raw = data.get("weather") or []
+    now_str = datetime.now().strftime("%Y-%m-%dT%H:%M")
+
+    hourly_time, hourly_temp, hourly_feels, hourly_prob, hourly_rain, hourly_code, hourly_wind, hourly_uv, hourly_vis = (
+        [], [], [], [], [], [], [], [], []
+    )
+    daily_time, daily_code, daily_max, daily_min, daily_rain, daily_prob, daily_uv, daily_sr, daily_ss, daily_wind = (
+        [], [], [], [], [], [], [], [], [], []
+    )
+
+    for day in days_raw[:2]:
+        date_str = day.get("date", datetime.now().strftime("%Y-%m-%d"))
+        daily_time.append(date_str)
+        daily_max.append(float(day.get("maxtempC", 0)))
+        daily_min.append(float(day.get("mintempC", 0)))
+        daily_uv.append(float(day.get("uvIndex", 0)))
+        astro = (day.get("astronomy") or [{}])[0]
+        daily_sr.append(f"{date_str}T{astro.get('sunrise', '06:00')}")
+        daily_ss.append(f"{date_str}T{astro.get('sunset', '18:00')}")
+
+        h_list = day.get("hourly") or []
+        probs = [int(h.get("chanceofrain", 0)) for h in h_list]
+        rains = [float(h.get("precipMM", 0)) for h in h_list]
+        winds = [float(h.get("windspeedKmph", 0)) for h in h_list]
+        daily_prob.append(max(probs) if probs else 0)
+        daily_rain.append(round(sum(rains), 1))
+        daily_wind.append(max(winds) if winds else 0)
+        daily_code.append(0)
+
+        for h in h_list:
+            hhmm = f"{int(h.get('time', 0)):04d}"
+            hourly_time.append(f"{date_str}T{hhmm[:2]}:{hhmm[2:]}")
+            hourly_temp.append(float(h.get("tempC", 0)))
+            hourly_feels.append(float(h.get("FeelsLikeC", 0)))
+            hourly_prob.append(int(h.get("chanceofrain", 0)))
+            hourly_rain.append(float(h.get("precipMM", 0)))
+            hourly_code.append(0)
+            hourly_wind.append(float(h.get("windspeedKmph", 0)))
+            hourly_uv.append(float(h.get("uvIndex", 0)))
+            hourly_vis.append(float(h.get("visibility", 10)) * 1000)
+
+    return {
+        "timezone": "Local",
+        "current": {
+            "time": now_str,
+            "temperature_2m": float(cur.get("temp_C", 0)),
+            "apparent_temperature": float(cur.get("FeelsLikeC", 0)),
+            "relative_humidity_2m": int(cur.get("humidity", 0)),
+            "precipitation": float(cur.get("precipMM", 0)),
+            "weather_code": 0,
+            "cloud_cover": int(cur.get("cloudcover", 0)),
+            "wind_speed_10m": float(cur.get("windspeedKmph", 0)),
+            "wind_gusts_10m": float(cur.get("WindGustKmph", cur.get("windspeedKmph", 0))),
+            "is_day": 1,
+        },
+        "hourly": {
+            "time": hourly_time,
+            "temperature_2m": hourly_temp,
+            "apparent_temperature": hourly_feels,
+            "precipitation_probability": hourly_prob,
+            "precipitation": hourly_rain,
+            "weather_code": hourly_code,
+            "wind_speed_10m": hourly_wind,
+            "uv_index": hourly_uv,
+            "visibility": hourly_vis,
+        },
+        "daily": {
+            "time": daily_time,
+            "weather_code": daily_code,
+            "temperature_2m_max": daily_max,
+            "temperature_2m_min": daily_min,
+            "precipitation_sum": daily_rain,
+            "precipitation_probability_max": daily_prob,
+            "uv_index_max": daily_uv,
+            "sunrise": daily_sr,
+            "sunset": daily_ss,
+            "wind_speed_10m_max": daily_wind,
+        },
+    }
+
+
+def fetch_weather():
+    params = {
+        "latitude": LATITUDE,
+        "longitude": LONGITUDE,
+        "timezone": "auto",
+        "forecast_days": 2,
+        "current": ",".join([
+            "temperature_2m", "apparent_temperature", "relative_humidity_2m",
+            "precipitation", "weather_code", "cloud_cover",
+            "wind_speed_10m", "wind_gusts_10m", "is_day",
+        ]),
+        "hourly": ",".join([
+            "temperature_2m", "apparent_temperature", "precipitation_probability",
+            "precipitation", "weather_code", "wind_speed_10m", "uv_index", "visibility",
+        ]),
+        "daily": ",".join([
+            "weather_code", "temperature_2m_max", "temperature_2m_min",
+            "precipitation_sum", "precipitation_probability_max",
+            "uv_index_max", "sunrise", "sunset", "wind_speed_10m_max",
+        ]),
+    }
+    last_exc = None
+    for attempt in range(3):
+        try:
+            r = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=HTTP_TIMEOUT)
+            if r.status_code in (429, 500, 502, 503, 504):
+                last_exc = requests.HTTPError(f"{r.status_code} {r.reason}", response=r)
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+            r.raise_for_status()
+            return r.json()
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+
+    print(f"[warn] Open-Meteo unavailable ({last_exc}); falling back to wttr.in", file=sys.stderr)
+    return _fetch_wttr_fallback()
 
 
 def fetch_air_quality():
@@ -371,7 +484,162 @@ def yes_no(flag):
     return "Yes, carry one" if flag else "Not needed"
 
 
-def render_html(s, g):
+def reverse_geocode_place():
+    """Resolve coordinates to a readable city/state label for display and local news."""
+    try:
+        r = requests.get(
+            "https://nominatim.openstreetmap.org/reverse",
+            params={"lat": LATITUDE, "lon": LONGITUDE, "format": "json", "zoom": 10},
+            headers={"User-Agent": "WeatherAgent/1.0"},
+            timeout=6,
+        )
+        if r.status_code == 200:
+            addr = r.json().get("address") or {}
+            city = addr.get("city") or addr.get("town") or addr.get("county") or addr.get("state_district") or ""
+            state = addr.get("state") or ""
+            country = addr.get("country") or ""
+            parts = [p for p in (city, state, country) if p]
+            if parts:
+                return ", ".join(parts), (city or state or country)
+    except Exception:
+        pass
+    return PLACE_NAME, PLACE_NAME
+
+
+def _fetch_newsapi_items(endpoint, params, count=2):
+    """Fetch news articles from NewsAPI.org using NEWS_API_KEY."""
+    r = requests.get(
+        f"https://newsapi.org/v2/{endpoint}",
+        params={**params, "pageSize": count, "apiKey": NEWS_API_KEY},
+        timeout=HTTP_TIMEOUT,
+    )
+    r.raise_for_status()
+    articles = r.json().get("articles") or []
+    items = []
+    for art in articles[:count]:
+        title = (art.get("title") or "").strip()
+        if not title or title == "[Removed]":
+            continue
+        items.append({
+            "title": title,
+            "description": (art.get("description") or "").strip(),
+            "link": (art.get("url") or "").strip(),
+            "pubDate": (art.get("publishedAt") or "").replace("T", " ").replace("Z", " UTC").strip(),
+            "source": ((art.get("source") or {}).get("name") or "").strip(),
+        })
+    return items
+
+
+def _fetch_rss_items(url, count=2):
+    """Fetch top news items from an RSS feed URL (fallback when NEWS_API_KEY is unset)."""
+    try:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        r.raise_for_status()
+        root = ET.fromstring(r.text)
+        items = []
+        for item in root.findall(".//item")[:count]:
+            source_el = item.find("source")
+            title = (item.findtext("title") or "").strip()
+            if not title:
+                continue
+            items.append({
+                "title": title,
+                "description": "",
+                "link": (item.findtext("link") or "").strip(),
+                "pubDate": (item.findtext("pubDate") or "").strip(),
+                "source": (source_el.text or "").strip() if source_el is not None else "",
+            })
+        return items
+    except Exception as exc:
+        print(f"[warn] news RSS fetch failed ({url}): {exc}", file=sys.stderr)
+        return []
+
+
+def fetch_news(local_query, count=2):
+    """Fetch `count` local news and `count` international news using NewsAPI.org (with RSS fallback)."""
+    local_items = []
+    intl_items = []
+    provider = "NewsAPI.org"
+
+    if NEWS_API_KEY:
+        try:
+            local_items = _fetch_newsapi_items(
+                "everything",
+                {"q": local_query or "India", "language": "en", "sortBy": "publishedAt"},
+                count=count,
+            )
+            intl_items = _fetch_newsapi_items(
+                "top-headlines",
+                {"category": "general", "language": "en"},
+                count=count,
+            )
+        except Exception as exc:
+            print(f"[warn] NewsAPI.org failed ({exc}); falling back to Google News RSS", file=sys.stderr)
+
+    if not local_items or not intl_items:
+        provider = "News RSS"
+        q = urllib.parse.quote_plus(local_query or "India")
+        if not local_items:
+            for url in (
+                f"https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en",
+                "https://www.thehindu.com/news/national/tamil-nadu/feeder/default.rss",
+                "https://feeds.bbci.co.uk/news/world/asia/india/rss.xml",
+            ):
+                local_items = _fetch_rss_items(url, count=count)
+                if local_items:
+                    break
+        if not intl_items:
+            for url in (
+                "https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en",
+                "https://feeds.bbci.co.uk/news/world/rss.xml",
+            ):
+                intl_items = _fetch_rss_items(url, count=count)
+                if intl_items:
+                    break
+
+    return {"local": local_items[:count], "international": intl_items[:count], "provider": provider}
+
+
+def render_news_list(items, empty_msg):
+    if not items:
+        return (
+            f'<div style="{FONT}font-size:13px;color:{C["muted"]};padding:12px;'
+            f'border:1px solid {C["line"]};background:{C["soft"]};">{e(empty_msg)}</div>'
+        )
+    rows_html = ""
+    for idx, item in enumerate(items):
+        bg = C["soft"] if idx % 2 == 0 else C["card"]
+        meta_parts = [p for p in (item.get("source"), item.get("pubDate")) if p]
+        meta = " &middot; ".join(e(p) for p in meta_parts)
+        desc = (item.get("description") or "").strip()
+        desc_html = (
+            f'<div style="{FONT}font-size:13px;color:{C["text"]};line-height:1.45;padding-top:4px;">{e(desc)}</div>'
+            if desc
+            else ""
+        )
+        link = item.get("link") or ""
+        link_html = (
+            f'<div style="padding-top:6px;"><a href="{e(link)}" '
+            f'style="{FONT}font-size:12px;color:{C["accent"]};text-decoration:none;">Read full story &rarr;</a></div>'
+            if link
+            else ""
+        )
+        rows_html += (
+            f'<tr style="background:{bg};"><td style="padding:12px 14px;border-bottom:1px solid {C["line"]};">'
+            f'<div style="{FONT}font-size:14px;font-weight:600;color:{C["text"]};line-height:1.4;">'
+            f'{idx + 1}. {e(item["title"])}</div>'
+            f'{desc_html}'
+            f'<div style="{FONT}font-size:12px;color:{C["muted"]};padding-top:4px;">{meta}</div>'
+            f'{link_html}'
+            f'</td></tr>'
+        )
+    return (
+        f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        f'style="border:1px solid {C["line"]};border-collapse:collapse;">{rows_html}</table>'
+    )
+
+
+def render_html(s, news):
     now = s["now"]
     nowrows = [
         ("Condition", e(now["condition"])),
@@ -383,43 +651,13 @@ def render_html(s, g):
         ("Air quality (US AQI)", f'{e(now["aqi_us"])} &middot; {e(now["aqi_label"])}'),
     ]
 
-    tr = g.get("transport", {})
-    um = g.get("umbrella", {})
-    guide = [
-        ("Umbrella", f'<b style="font-weight:600;">{e(yes_no(um.get("needed")))}</b><br>{e(um.get("advice"))}'),
-        ("Best way to travel", f'<b style="font-weight:600;">{e(str(tr.get("recommendation", "")).title())}</b>'),
-        ("Car preparation", e(tr.get("car"))),
-        ("Bike preparation", e(tr.get("bike"))),
-        ("What to wear", e(g.get("clothing"))),
-        ("Health and air", e(g.get("health"))),
-        ("Best time to go out", e(g.get("best_time_to_go_out"))),
-    ]
-    carry = g.get("things_to_carry") or []
-    if carry:
-        guide.append(("Carry", e(", ".join(map(str, carry)))))
-
-    hourly = grid_table(
-        ["Time", "Temp", "Feels", "Rain %", "Rain mm", "Wind", "UV", "Sky"],
-        [[h["time"], f'{h["temp_c"]}°', f'{h["feels_c"]}°', f'{h["rain_prob_pct"]}%',
-          h["rain_mm"], f'{h["wind_kmh"]} km/h', h["uv"], h["condition"]] for h in s["next_hours"]])
-
-    daily = grid_table(
-        ["Date", "Sky", "Min / Max", "Rain", "Rain %", "UV max", "Sun"],
-        [[d["date"], d["condition"], f'{d["min_c"]}° / {d["max_c"]}°', f'{d["rain_mm"]} mm',
-          f'{d["rain_prob_pct"]}%', d["uv_max"], f'{d["sunrise"]} - {d["sunset"]}'] for d in s["days"]])
-
-    cautions = [c for c in (g.get("cautions") or []) if str(c).strip()]
-    caution_html = ""
-    if cautions:
-        items = "".join(f'<tr><td style="{FONT}font-size:13px;color:{C["text"]};padding:8px 12px;'
-                        f'border-bottom:1px solid {C["line"]};">{e(c)}</td></tr>' for c in cautions)
-        caution_html = section("Heads up", f'<table role="presentation" width="100%" cellpadding="0" '
-                               f'cellspacing="0" style="border:1px solid {C["line"]};background:{C["soft"]};'
-                               f'border-collapse:collapse;">{items}</table>')
+    local_html = render_news_list(news.get("local") or [], "Local news unavailable right now.")
+    intl_html = render_news_list(news.get("international") or [], "International news unavailable right now.")
+    news_provider = news.get("provider") or "News API"
 
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Weather brief</title></head>
+<title>Weather &amp; News Brief</title></head>
 <body style="margin:0;padding:0;background:{C['page']};">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:{C['page']};">
 <tr><td align="center" style="padding:24px 12px;">
@@ -427,42 +665,44 @@ def render_html(s, g):
        style="max-width:640px;width:100%;background:{C['card']};border:1px solid {C['line']};">
 
 <tr><td style="padding:26px 28px 18px 28px;border-bottom:1px solid {C['line']};background:{C['head']};">
-  <div style="{FONT}font-size:12px;letter-spacing:1px;text-transform:uppercase;color:{C['muted']};">Daily weather brief</div>
-  <div style="{FONT}font-size:22px;color:{C['text']};padding-top:6px;">{e(g.get('headline'))}</div>
+  <div style="{FONT}font-size:12px;letter-spacing:1px;text-transform:uppercase;color:{C['muted']};">Weather &amp; news brief</div>
+  <div style="{FONT}font-size:22px;color:{C['text']};padding-top:6px;">{e(s['place'])} &middot; {e(now['temp_c'])} &deg;C ({e(now['condition'])})</div>
   <div style="{FONT}font-size:13px;color:{C['muted']};padding-top:6px;">
-    {e(s['place'])} &middot; {e(s['latitude'])}, {e(s['longitude'])} &middot; {e(s['generated_at'])}</div>
+    {e(s['latitude'])}, {e(s['longitude'])} &middot; {e(s['generated_at'])}</div>
 </td></tr>
 
-<tr><td style="padding:20px 28px 0 28px;{FONT}font-size:14px;line-height:1.6;color:{C['text']};">{e(g.get('summary'))}</td></tr>
-
-{section('Right now', kv_table(nowrows))}
-{section('Travel guidance', kv_table(guide))}
-{caution_html}
-{section('Next 12 hours', hourly)}
-{section('Today and tomorrow', daily)}
+{section('Weather right now', kv_table(nowrows))}
+{section('Local news (2)', local_html)}
+{section('International news (2)', intl_html)}
 
 <tr><td style="padding:24px 28px;{FONT}font-size:11px;line-height:1.6;color:{C['muted']};">
-  Data: Open-Meteo &middot; Guidance: Groq ({e(g.get('_model'))}). Advice is generated from forecast data, use your own judgement.
+  Weather: Open-Meteo &middot; News: {e(news_provider)}.
 </td></tr>
 
 </table></td></tr></table></body></html>"""
 
 
-def render_text(s, g):
-    now, um, tr = s["now"], g.get("umbrella", {}), g.get("transport", {})
+def render_text(s, news):
+    now = s["now"]
     lines = [
-        f"DAILY WEATHER BRIEF - {s['place']} ({s['latitude']}, {s['longitude']}) - {s['generated_at']}",
-        g.get("headline", ""), "", g.get("summary", ""), "",
-        f"Now: {now['condition']}, {now['temp_c']}C (feels {now['feels_c']}C), humidity {now['humidity_pct']}%, "
-        f"wind {now['wind_kmh']} km/h, AQI {now['aqi_us']} ({now['aqi_label']})", "",
-        f"Umbrella: {yes_no(um.get('needed'))} - {um.get('advice', '')}",
-        f"Travel: {tr.get('recommendation', '')}",
-        f"Car: {tr.get('car', '')}", f"Bike: {tr.get('bike', '')}",
-        f"Wear: {g.get('clothing', '')}", f"Health: {g.get('health', '')}",
-        f"Best time: {g.get('best_time_to_go_out', '')}", "",
+        f"WEATHER & NEWS BRIEF - {s['place']} ({s['latitude']}, {s['longitude']}) - {s['generated_at']}",
+        "",
+        f"Weather: {now['condition']}, {now['temp_c']}C (feels {now['feels_c']}C), humidity {now['humidity_pct']}%, "
+        f"wind {now['wind_kmh']} km/h (gusts {now['gust_kmh']} km/h), cloud {now['cloud_pct']}%, "
+        f"rain {now['rain_mm']} mm, AQI {now['aqi_us']} ({now['aqi_label']})",
+        "",
     ]
-    for h in s["next_hours"]:
-        lines.append(f"{h['time']}  {h['temp_c']}C  rain {h['rain_prob_pct']}%  {h['condition']}")
+    for label, key in [("LOCAL NEWS", "local"), ("INTERNATIONAL NEWS", "international")]:
+        items = news.get(key) or []
+        lines.append(f"{label}:")
+        if items:
+            for idx, item in enumerate(items, 1):
+                lines.append(f"  {idx}. {item['title']}")
+                if item.get("link"):
+                    lines.append(f"     {item['link']}")
+        else:
+            lines.append("  Unavailable")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -523,22 +763,29 @@ def main():
     args = ap.parse_args()
 
     if args.demo:
-        snapshot, guidance = demo_data()
+        snapshot, _ = demo_data()
+        news = {
+            "local": [
+                {"title": "Sample local news headline 1", "description": "", "link": "https://news.google.com", "pubDate": "Today", "source": "Local News"},
+                {"title": "Sample local news headline 2", "description": "", "link": "https://news.google.com", "pubDate": "Today", "source": "Local News"},
+            ],
+            "international": [
+                {"title": "Sample international news headline 1", "description": "", "link": "https://news.google.com", "pubDate": "Today", "source": "World News"},
+                {"title": "Sample international news headline 2", "description": "", "link": "https://news.google.com", "pubDate": "Today", "source": "World News"},
+            ],
+            "provider": "Demo",
+        }
         args.dry_run = True
     else:
         print(f"[weather] fetching Open-Meteo for {LATITUDE}, {LONGITUDE}")
         snapshot = build_snapshot(fetch_weather(), fetch_air_quality())
-        if not GROQ_API_KEY:
-            guidance = fallback_guidance(snapshot, "GROQ_API_KEY not set")
-        else:
-            try:
-                guidance = get_guidance(snapshot)
-            except Exception as exc:
-                print(f"[groq] guidance failed: {exc}", file=sys.stderr)
-                guidance = fallback_guidance(snapshot, str(exc)[:120])
+        place_label, news_query = reverse_geocode_place()
+        snapshot["place"] = place_label
+        print(f"[news] fetching 2 local ({news_query}) and 2 international news")
+        news = fetch_news(news_query, count=2)
 
-    html_body, text_body = render_html(snapshot, guidance), render_text(snapshot, guidance)
-    subject = f"Weather brief - {snapshot['place']} - {datetime.now():%d %b %Y}"
+    html_body, text_body = render_html(snapshot, news), render_text(snapshot, news)
+    subject = f"Weather & News - {snapshot['place']} - {datetime.now():%d %b %Y}"
 
     if args.dry_run or not (EMAIL_USER and EMAIL_PASS and EMAIL_TO):
         if not args.dry_run:
